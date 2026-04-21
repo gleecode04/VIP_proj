@@ -1,67 +1,47 @@
-# Empatica data retrieval (S3)
+# Empatica S3 ingestion
 
-Empatica study data lives in **Amazon S3**. Keys and URLs come from the access credentials / URL the platform gives you (*Data Access and Retrieval* in Empatica docs, AWS SDK or CLI).
+This folder contains the code used to pull minute-level biomarker CSVs from the Empatica-backed S3 bucket and optionally trigger model inference.
 
-## Read-only policy
+## Primary files
 
-- Do **not** overwrite downloaded `aggregated_per_minute` CSVs in place when merging or feature-building.
-- Keep canonical lab training data under `Data/ml_input` unchanged; write derived outputs to new paths.
+- `avro_poller.py`
+  Flask-backed poller. Downloads the latest `aggregated_per_minute` biomarker CSVs, tracks the newest valid row, and can run `final_ml` prediction after each new minute.
+- `fetch_s3.py`
+  Lower-level S3 fetch helper.
+- `poll_inference.py`
+  Simple interval loop for repeatedly running inference on a local biomarker session folder.
+- `ingest_minute_biomarkers.py`
+  Aggregates a local session folder of minute biomarker CSVs into model features.
 
-## Setup
-
-```bash
-pip install boto3 pyyaml
-export AWS_ACCESS_KEY_ID="..."
-export AWS_SECRET_ACCESS_KEY="..."
-export S3_ACCESS_URL="s3://your-bucket/your/prefix/"
-export LOCAL_PATH="$HOME/empatica_minute_csv"
-```
-
-## Minute digital biomarkers (not raw Avro)
-
-Point at **`.../digital_biomarkers/aggregated_per_minute/`** or use:
+## Required environment variables
 
 ```bash
-python emphatica/fetch_s3.py --biomarkers-only --max-keys 200
-python emphatica/fetch_s3.py --download --biomarkers-only --skip-raw-data --max-keys 500
+export AWS_ACCESS_KEY_ID='...'
+export AWS_SECRET_ACCESS_KEY='...'
+export EMPHATICA_S3_PARTICIPANT_PREFIX='v2/.../participant_data/'
 ```
 
-`--biomarkers-only` appends `digital_biomarkers/aggregated_per_minute/` when missing.  
-`--skip-raw-data` skips keys under `/raw_data/`.
-
-## Merge + 5-minute window (local CSVs)
+Optional:
 
 ```bash
-python emphatica/ingest_minute_biomarkers.py /path/to/session_folder --window 5 --mode agg --out /tmp/features.csv
+export EMPHATICA_S3_BUCKET='empatica-us-east-1-prod-data'
+export EMPHATICA_LOCAL_BIOMARKER_DIR="$PWD/Data/incoming_biomarkers"
+export VIP_MODEL_DIR="$PWD/Data/outputs/ml_results_final_ml"
+export PREDICT_WINDOW_ROWS=5
 ```
 
-Session folder = all `*.csv` for one participant window. Column allowlist: **`biomarker_column_map.yaml`**.
+## Run the poller
 
-## Near–real-time poll (5 min)
+Foreground terminal output:
 
 ```bash
-export POLL_INTERVAL_SEC=300
-export BIOMARKER_SESSION=/path/to/sessions/current_id
-# optional: export RUN_FETCH=1
-python emphatica/poll_inference.py
+python poll_s3_frustration_loop.py --poll-seconds 300 --predict-window-rows 5
 ```
 
-Trains/runs **`train.py --predict-biomarker-session`** each tick (requires biomarker models saved first).
+Flask endpoint plus background poll thread:
 
-## ML integration
+```bash
+python emphatica/avro_poller.py --poll-seconds 300 --predict
+```
 
-| Command | Purpose |
-|---------|---------|
-| `python train.py --feature-source merged` | Default: `Data/ml_input` wrist merged features |
-| `python train.py --feature-source biomarker` | Train on `Data/biomarker_input` (see `Data/biomarker_input/README.txt`) |
-| `python train.py --predict-biomarker-session DIR` | Predict one session using `model_meta_biomarker5.json` |
-
-Biomarker artifacts: `pipeline_*_biomarker5.joblib`, `model_meta_biomarker5.json` in `Data/outputs/ml_results/` (or `--output-dir`).
-
-## Raw `.avro`
-
-Still under `.../raw_data/<schema_version>/`. Use project Avro scripts if needed; this flow targets **per-minute biomarker CSVs** only.
-
-## AWS CLI
-
-`s3 sync` against your study prefix works the same as in Empatica’s export guide; `fetch_s3.py` is a small boto3 helper.
+The live predictor expects the trained `final_ml` artifact to exist locally under `VIP_MODEL_DIR`.
